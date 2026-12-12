@@ -247,6 +247,10 @@ pub fn build_webview<'a>(
   // 宿主层 Alt+Home 的送达通道（`proxy` 本身随后被 new-window 闭包 move 掉）。
   let home_proxy = proxy.clone();
   let host_for_load = Arc::clone(&current_host);
+  // Site d'origine de l'app (fixe) : sert à bloquer les redirections vers d'autres sites.
+  // Variable d'environnement W2A_ALLOW_EXTERNAL=1 -> désactive ce blocage (secours).
+  let home_host = tail_core::host_of(&config.url);
+  let allow_all_nav = std::env::var_os("W2A_ALLOW_EXTERNAL").is_some();
   // 回首页目标：主窗口与弹窗共用同一份（弹窗内的 Alt+Home 也回到应用起始页）。
   let home_for_popup = config.url.clone();
 
@@ -285,6 +289,9 @@ pub fn build_webview<'a>(
           *host = tail_core::host_of(&loaded);
         }
       }
+    })
+    .with_navigation_handler(move |url| {
+      allow_all_nav || crate::popup::allow_navigation(&url, &home_host)
     })
     .with_new_window_req_handler(move |url, features| {
       // wry 默认不注册本处理器，WebView2 会静默丢弃新窗口请求——这正是

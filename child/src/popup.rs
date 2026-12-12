@@ -35,23 +35,66 @@ pub enum NewWindowAction {
 /// [`SameTab`]: NewWindowAction::SameTab
 /// [`Ignore`]: NewWindowAction::Ignore
 pub fn classify_new_window(url: &str, opener_host: &str, has_popup_features: bool) -> NewWindowAction {
+  // Mode « anti-popups » : on ne laisse plus une page ouvrir le navigateur système,
+  // ni créer des fenêtres vides ou publicitaires. Seuls restent permis :
+  // les liens du même site, et les fenêtres de connexion (OAuth) de fournisseurs connus.
   if is_blank(url) {
-    return NewWindowAction::Popup;
-  }
-  if is_http_url(url) {
-    if has_popup_features {
-      return NewWindowAction::Popup;
-    }
-    return if same_site(&tail_core::host_of(url), opener_host) {
-      NewWindowAction::SameTab
-    } else {
-      NewWindowAction::External
-    };
-  }
-  if is_internal_pseudo(url) {
     return NewWindowAction::Ignore;
   }
-  NewWindowAction::External
+  if is_http_url(url) {
+    let host = tail_core::host_of(url);
+    if same_site(&host, opener_host) {
+      return if has_popup_features {
+        NewWindowAction::Popup
+      } else {
+        NewWindowAction::SameTab
+      };
+    }
+    return if is_auth_host(&host) {
+      NewWindowAction::Popup
+    } else {
+      NewWindowAction::Ignore
+    };
+  }
+  if is_mail_or_tel(url) {
+    return NewWindowAction::External;
+  }
+  NewWindowAction::Ignore
+}
+
+/// Navigation de la fenêtre principale : `true` = autorisée.
+/// Autorise le même site que la page d'accueil de l'app, les fournisseurs de connexion
+/// connus, et tout ce qui n'est pas http(s) (about:blank, blob:, data: utilisés en interne).
+/// Bloque les redirections vers d'autres sites (typiquement les pubs).
+pub fn allow_navigation(url: &str, home_host: &str) -> bool {
+  if !is_http_url(url) {
+    return true;
+  }
+  let host = tail_core::host_of(url);
+  same_site(&host, home_host) || is_auth_host(&host)
+}
+
+/// Fournisseurs de connexion courants, nécessaires pour « Se connecter avec… ».
+fn is_auth_host(host: &str) -> bool {
+  const AUTH: [&str; 11] = [
+    "accounts.google.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "appleid.apple.com",
+    "github.com",
+    "facebook.com",
+    "discord.com",
+    "twitter.com",
+    "x.com",
+    "auth0.com",
+    "okta.com",
+  ];
+  AUTH.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+fn is_mail_or_tel(url: &str) -> bool {
+  let scheme = url.trim_start().split_once(':').map(|(s, _)| s).unwrap_or("");
+  scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("tel")
 }
 
 /// 弹窗 ipc 消息要求的动作（见 [`parse_popup_ipc`]）。
@@ -120,9 +163,8 @@ mod tests {
   use super::*;
 
   #[test]
-  fn classify_routes_http_by_site_and_popup_features() {
+  fn classify_routes_http_by_site() {
     let opener = "www.example.com";
-    // 站内（同 host 或互为子域）普通链接 → 就地导航
     assert_eq!(
       classify_new_window("https://www.example.com/a", opener, false),
       NewWindowAction::SameTab
@@ -131,56 +173,38 @@ mod tests {
       classify_new_window("https://example.com/b", opener, false),
       NewWindowAction::SameTab
     );
-    assert_eq!(
-      classify_new_window("https://cdn.example.com/c", "example.com", false),
-      NewWindowAction::SameTab
-    );
-    assert_eq!(
-      classify_new_window("https://example.com/d", "cdn.example.com", false),
-      NewWindowAction::SameTab
-    );
-    // 跨站普通链接 → 系统默认程序
-    assert_eq!(
-      classify_new_window("https://other.com/x", opener, false),
-      NewWindowAction::External
-    );
-    // 前缀相似 ≠ 子域
-    assert_eq!(
-      classify_new_window("https://evilexample.com/x", "example.com", false),
-      NewWindowAction::External
-    );
-    assert_eq!(
-      classify_new_window("https://example.com.evil.com/x", "example.com", false),
-      NewWindowAction::External
-    );
-    // 带 popup 特征 → 独立窗口（即便同站）
+    // même site + fonctionnalités de popup -> fenêtre dédiée
     assert_eq!(
       classify_new_window("https://www.example.com/login", opener, true),
       NewWindowAction::Popup
     );
-    // 跨站 + popup 特征 → 独立窗口（不必外发）
+    // autre site : bloqué (plus d'ouverture du navigateur système)
+    assert_eq!(classify_new_window("https://other.com/x", opener, false), NewWindowAction::Ignore);
+    assert_eq!(classify_new_window("https://other.com/x", opener, true), NewWindowAction::Ignore);
     assert_eq!(
-      classify_new_window("https://other.com/oauth", opener, true),
+      classify_new_window("https://evilexample.com/x", "example.com", false),
+      NewWindowAction::Ignore
+    );
+    assert_eq!(
+      classify_new_window("https://example.com.evil.com/x", "example.com", false),
+      NewWindowAction::Ignore
+    );
+    // connexion OAuth connue : autorisée en fenêtre dédiée
+    assert_eq!(
+      classify_new_window("https://accounts.google.com/o/oauth2", opener, true),
       NewWindowAction::Popup
     );
   }
 
   #[test]
-  fn classify_keeps_blank_windows_in_app() {
-    // 空白窗必须在应用内建窗，否则系统浏览器只弹一张空白页
-    assert_eq!(
-      classify_new_window("about:blank", "example.com", false),
-      NewWindowAction::Popup
-    );
-    assert_eq!(classify_new_window("", "example.com", true), NewWindowAction::Popup);
-    assert_eq!(
-      classify_new_window("ABOUT:BLANK", "example.com", false),
-      NewWindowAction::Popup
-    );
+  fn classify_blocks_blank_windows() {
+    assert_eq!(classify_new_window("about:blank", "example.com", false), NewWindowAction::Ignore);
+    assert_eq!(classify_new_window("", "example.com", true), NewWindowAction::Ignore);
+    assert_eq!(classify_new_window("ABOUT:BLANK", "example.com", false), NewWindowAction::Ignore);
   }
 
   #[test]
-  fn classify_hands_real_schemes_to_system() {
+  fn classify_only_mail_and_tel_go_to_system() {
     assert_eq!(
       classify_new_window("mailto:a@b.com", "example.com", false),
       NewWindowAction::External
@@ -189,11 +213,17 @@ mod tests {
       classify_new_window("tel:+8613800000000", "example.com", false),
       NewWindowAction::External
     );
-    // 自定义协议即使带 popup 特征也交系统（不建窗）
-    assert_eq!(
-      classify_new_window("myapp://x", "example.com", true),
-      NewWindowAction::External
-    );
+    assert_eq!(classify_new_window("myapp://x", "example.com", true), NewWindowAction::Ignore);
+  }
+
+  #[test]
+  fn allow_navigation_blocks_cross_site_redirects() {
+    assert!(allow_navigation("https://example.com/a", "www.example.com"));
+    assert!(allow_navigation("https://cdn.example.com/a", "example.com"));
+    assert!(allow_navigation("https://accounts.google.com/x", "example.com"));
+    assert!(allow_navigation("about:blank", "example.com"));
+    assert!(!allow_navigation("https://ads.tracker.net/x", "example.com"));
+    assert!(!allow_navigation("https://example.com.evil.com/", "example.com"));
   }
 
   #[test]
