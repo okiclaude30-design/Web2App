@@ -33,6 +33,8 @@ pub(crate) const HOST_ONLY: bool = false;
 pub enum ChildEvent {
   /// 新窗口请求判定为站内 → 在当前窗口就地导航。
   OpenInCurrent(String),
+  /// Un site demande d'ouvrir un lien d'un autre site : on demande d'abord à l'utilisateur.
+  AskOpen(String),
   /// 页面全屏状态变化（HTML5 Fullscreen API）。
   Fullscreen(bool),
   /// 页面文档标题变化 → 同步窗口标题。
@@ -133,6 +135,15 @@ pub fn open_webview(config: AppConfig) -> Result<(), String> {
       Event::UserEvent(ChildEvent::OpenInCurrent(url)) => {
         let _ = webview.load_url(&url);
       }
+      Event::UserEvent(ChildEvent::AskOpen(url)) => {
+        use std::sync::atomic::Ordering;
+        if !PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+          if ask_open_external(&url) {
+            crate::platform::shell_open(&url);
+          }
+          PROMPT_OPEN.store(false, Ordering::SeqCst);
+        }
+      }
       Event::UserEvent(ChildEvent::Fullscreen(on)) => {
         window.set_fullscreen(if on { Some(Fullscreen::Borderless(None)) } else { None });
       }
@@ -231,6 +242,37 @@ pub fn build_window(
 /// 生命周期：`window` 与 `context` 统一取 `'a`——Linux 的挂载路径（`platform::mount_webview`
 /// → `build_gtk`）要求容器窗口与 `WebContext` 的借用都覆盖 WebView 构建期，分离的生命周期
 /// 会让调用点无法证明二者同时有效。Windows 侧直通路径同样接受该约束，无额外影响。
+/// Une seule question à la fois : évite qu'une page enchaîne les demandes.
+static PROMPT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Question Oui/Non (défaut « Non »). Windows : boîte native MessageBoxW.
+#[cfg(windows)]
+fn ask_open_external(url: &str) -> bool {
+  #[link(name = "user32")]
+  extern "system" {
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+  }
+  const MB_YESNO: u32 = 0x4;
+  const MB_ICONQUESTION: u32 = 0x20;
+  const MB_DEFBUTTON2: u32 = 0x100;
+  const IDYES: i32 = 6;
+  let text: Vec<u16> = format!("Ce site veut ouvrir un autre site :\n\n{url}\n\nAutoriser ?")
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+  let caption: Vec<u16> = "Web2App".encode_utf16().chain(Some(0)).collect();
+  // SAFETY: les deux chaînes sont NUL-terminées et vivent pendant l'appel ; hwnd=0 est valide.
+  unsafe {
+    MessageBoxW(0, text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+  }
+}
+
+/// Hors Windows : pas de question, on refuse (comportement sûr par défaut).
+#[cfg(not(windows))]
+fn ask_open_external(_url: &str) -> bool {
+  false
+}
+
 pub fn build_webview<'a>(
   window: &'a Window,
   config: &AppConfig,
@@ -314,7 +356,12 @@ pub fn build_webview<'a>(
             wry::NewWindowResponse::Deny
           })
         }
-        NewWindowAction::Ignore => wry::NewWindowResponse::Deny,
+        NewWindowAction::Ignore => {
+          if crate::popup::is_http_url(&url) && !PROMPT_OPEN.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = proxy.send_event(ChildEvent::AskOpen(url));
+          }
+          wry::NewWindowResponse::Deny
+        }
       }
     });
 
