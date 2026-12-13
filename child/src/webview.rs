@@ -35,6 +35,8 @@ pub enum ChildEvent {
   OpenInCurrent(String),
   /// Un site demande d'ouvrir un lien d'un autre site : on demande d'abord à l'utilisateur.
   AskOpen(String),
+  /// Navigation de la fenêtre principale vers un autre site : on demande d'abord.
+  AskNav(String),
   /// 页面全屏状态变化（HTML5 Fullscreen API）。
   Fullscreen(bool),
   /// 页面文档标题变化 → 同步窗口标题。
@@ -134,6 +136,18 @@ pub fn open_webview(config: AppConfig) -> Result<(), String> {
       // ---- 宿主侧动作（均由 'static 回调经 proxy 转达） ----
       Event::UserEvent(ChildEvent::OpenInCurrent(url)) => {
         let _ = webview.load_url(&url);
+      }
+      Event::UserEvent(ChildEvent::AskNav(url)) => {
+        use std::sync::atomic::Ordering;
+        if !PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+          if ask_open_external(&url) {
+            if let Ok(mut v) = ALLOWED_NAV_HOSTS.lock() {
+              v.push(tail_core::host_of(&url));
+            }
+            let _ = webview.load_url(&url);
+          }
+          PROMPT_OPEN.store(false, Ordering::SeqCst);
+        }
       }
       Event::UserEvent(ChildEvent::AskOpen(url)) => {
         use std::sync::atomic::Ordering;
@@ -243,6 +257,9 @@ pub fn build_window(
 /// → `build_gtk`）要求容器窗口与 `WebContext` 的借用都覆盖 WebView 构建期，分离的生命周期
 /// 会让调用点无法证明二者同时有效。Windows 侧直通路径同样接受该约束，无额外影响。
 /// Une seule question à la fois : évite qu'une page enchaîne les demandes.
+/// Sites auxquels l'utilisateur a dit « Oui » pendant cette session.
+static ALLOWED_NAV_HOSTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 static PROMPT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Question Oui/Non (défaut « Non »). Windows : boîte native MessageBoxW.
@@ -288,6 +305,7 @@ pub fn build_webview<'a>(
   let download_done_proxy = proxy.clone();
   // 宿主层 Alt+Home 的送达通道（`proxy` 本身随后被 new-window 闭包 move 掉）。
   let home_proxy = proxy.clone();
+  let nav_proxy = proxy.clone();
   let host_for_load = Arc::clone(&current_host);
   // Site d'origine de l'app (fixe) : sert à bloquer les redirections vers d'autres sites.
   // Variable d'environnement W2A_ALLOW_EXTERNAL=1 -> désactive ce blocage (secours).
@@ -333,7 +351,20 @@ pub fn build_webview<'a>(
       }
     })
     .with_navigation_handler(move |url| {
-      allow_all_nav || crate::popup::allow_navigation(&url, &home_host)
+      if allow_all_nav || crate::popup::allow_navigation(&url, &home_host) {
+        return true;
+      }
+      if crate::popup::is_http_url(&url) {
+        let host = tail_core::host_of(&url);
+        let allowed = ALLOWED_NAV_HOSTS.lock().map(|v| v.contains(&host)).unwrap_or(false);
+        if allowed {
+          return true;
+        }
+        if !PROMPT_OPEN.load(std::sync::atomic::Ordering::SeqCst) {
+          let _ = nav_proxy.send_event(ChildEvent::AskNav(url));
+        }
+      }
+      false
     })
     .with_new_window_req_handler(move |url, features| {
       // wry 默认不注册本处理器，WebView2 会静默丢弃新窗口请求——这正是
